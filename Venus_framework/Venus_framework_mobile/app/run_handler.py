@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import logging
 import time
 import base64
@@ -31,6 +32,10 @@ POLICY_REGISTRY = {
 }
 
 
+def _elapsed_ms(start: float) -> int:
+    return round((time.perf_counter() - start) * 1000)
+
+
 class RunHandler:
     """Coordinate device control, policy execution, and trajectory storage."""
     
@@ -54,6 +59,7 @@ class RunHandler:
             **policy_kwargs: Additional policy arguments.
         """
         self.logger = logging.getLogger(__name__)
+        self._step_ms = {}
         self.runtime_context = RuntimeContext()
         self.step_limit = ep_config.get('step_limit')
         self.ep_config = ep_config
@@ -113,7 +119,8 @@ class RunHandler:
             Whether the task completed successfully.
         """
         self.purpose = purpose
-        episode_start_time = time.time()
+        episode_start_time = time.perf_counter()
+        timings = []
         
         # Build the trajectory directory name from the timestamp, task prefix, and short UUID.
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -146,14 +153,19 @@ class RunHandler:
                 break
         
         while self.runtime_context.step < self.step_limit:
-            step_start_time = time.time()
+            step_start_time = time.perf_counter()
+            self._step_ms = ms = dict(capture=0, prepare=0, policy=0, reflection=0, save=0, action=0, settle=0)
+            timings.append(ms)
             self.runtime_context.step += 1
             step_num = self.runtime_context.step
             self.logger.info("当前步数: %d", step_num)
             
             # 1. Capture a screenshot.
+            start = time.perf_counter()
             screenshot_data = self.req_from_client()
+            ms["capture"] = _elapsed_ms(start)
             if screenshot_data.get('ep_end'):
+                ms["total"] = _elapsed_ms(step_start_time)
                 self.logger.info("截图获取失败，任务结束")
                 ep_end = True
                 termination_reason = "screenshot_failed"
@@ -166,6 +178,7 @@ class RunHandler:
 
             reflection_history = []
             if self.reflection_supervisor and action is not None:
+                start = time.perf_counter()
                 from verify.reflection_supervisor import build_feedback
                 for retry_index in range(self.reflection_supervisor.max_retries):
                     judgment = self.reflection_supervisor.judge_action(
@@ -196,6 +209,7 @@ class RunHandler:
                     if action is None:
                         break
                 self.reflection_supervisor.notify_step_committed()
+                ms["reflection"] = _elapsed_ms(start)
             
             # Print the model's reasoning.
             if think:
@@ -216,10 +230,12 @@ class RunHandler:
             
             # 3. Save the screenshot.
             screenshot_path = f"step_{step_num:03d}.png"
+            start = time.perf_counter()
             self._save_screenshot(
                 screenshot_data['screenshot_str'],
                 os.path.join(screenshots_dir, screenshot_path)
             )
+            ms["save"] = _elapsed_ms(start)
             
             # 4. Execute the action.
             success = False
@@ -240,8 +256,12 @@ class RunHandler:
                 ep_end = True
                 termination_reason = "success" if is_successful else "call_user"
             else:
+                start = time.perf_counter()
                 success = self.rsp_to_client(action)
+                ms["action"] = _elapsed_ms(start)
+                start = time.perf_counter()
                 time.sleep(2.5)
+                ms["settle"] = _elapsed_ms(start)
                 
                 # Update the history.
                 history_item = {
@@ -255,6 +275,13 @@ class RunHandler:
                 self.policy.report_result(success)
             
             # 5. Record step data, storing only the screenshot path rather than raw image data.
+            step_time = time.perf_counter() - step_start_time
+            ms["total"] = round(step_time * 1000)
+            self.logger.info(
+                "第 %d 步耗时(ms): 总计 %d，截图 %d，预处理 %d，策略 %d，反思及重试 %d，存图 %d，执行 %d，等待 %d",
+                step_num, ms["total"], ms["capture"], ms["prepare"], ms["policy"],
+                ms["reflection"], ms["save"], ms["action"], ms["settle"],
+            )
             step_data = {
                 'step': step_num,
                 'screenshot_path': screenshot_path,
@@ -267,7 +294,8 @@ class RunHandler:
                 'reflection_history': reflection_history,
                 'success': success,
                 'timestamp': time.time(),
-                'step_time': time.time() - step_start_time
+                'step_time': step_time,
+                'timing_ms': ms,
             }
             episode_data.append(step_data)
             
@@ -280,7 +308,15 @@ class RunHandler:
             termination_reason = "max_steps"
                 
         # Calculate total elapsed time.
-        run_time = time.time() - episode_start_time
+        run_time = time.perf_counter() - episode_start_time
+        # Keep the standalone report numeric: no prompts, device identifiers, paths or model output.
+        totals = {key: sum(row[key] for row in timings) for key in timings[0]} if timings else {}
+        report = {"run_ms": round(run_time * 1000), "totals_ms": totals, "steps_ms": timings}
+        try:
+            with open(os.path.join(episode_dir, "timing.json"), "w", encoding="utf-8") as f:
+                json.dump(report, f, indent=2)
+        except OSError as e:
+            self.logger.warning("保存耗时统计失败: %s", e.strerror)
         
         # Build the complete trajectory.
         trajectory = {
@@ -371,10 +407,14 @@ class RunHandler:
     def handle_client_req(self, req_data: Dict[str, Any]) -> tuple:
         """Process a request and obtain the next action."""
         self.logger.info("开始处理状态")
+        start = time.perf_counter()
         state = self.state_processor.process(req_data, self.runtime_context.step, self.runtime_context.history)
+        self._step_ms["prepare"] = _elapsed_ms(start)
         
         self.logger.info("请求策略决策")
+        start = time.perf_counter()
         action, pred_action, parse_result, think, conclusion = self.policy.get_next_action(state)
+        self._step_ms["policy"] = _elapsed_ms(start)
         self.logger.info("策略输出: %s", action)
         return state, action, pred_action, parse_result, think, conclusion
     
